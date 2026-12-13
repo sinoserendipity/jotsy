@@ -102,6 +102,18 @@ jobs:
       - name: Flutter pub get
         run: flutter pub get
 
+      # device_info_plus 12.4.0 起用了 NSProcessInfo.isiOSAppOnVision，
+      # 写法是 @available(iOS 26.1, *)，需要 iOS 26.1 SDK（Xcode 26.1+）才认这个
+      # selector，旧 Xcode 直接报 "No visible @interface"。该属性我们并不使用，
+      # 把调用改成 NO 即可（plus_plugins #3716 引入的问题）。
+      - name: Patch device_info_plus for older Xcode
+        run: |
+          FILE=$(find "$HOME/.pub-cache" -path '*device_info_plus*/FPPDeviceInfoPlusPlugin.m' | head -1)
+          if [ -z "$FILE" ]; then echo "未找到插件源码，跳过"; exit 0; fi
+          echo "patch: $FILE"
+          perl -pi -e 's/\[info isiOSAppOnVision\]/NO/' "$FILE"
+          grep -n "isiOSAppOnVision" "$FILE" || true
+
       - name: Build (no codesign)
         run: flutter build ios --release --no-codesign
 
