@@ -11,17 +11,27 @@ on:
 
 jobs:
   build:
-    # Flutter 3.47 需要 Xcode 16+，macos-15 自带，macos-latest 也可
-    runs-on: macos-15
+    # 插件依赖（video_player_avfoundation 2.12.x、device_info_plus 12.4+）
+    # 需要 Xcode 26 / Swift 6.2，镜像里默认的 Xcode 往往更旧，下面会切到最新版
+    runs-on: macos-latest
     timeout-minutes: 60
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Show toolchain
+      # 切到镜像里最新的稳定版 Xcode（跳过 beta），并打印版本便于排查
+      - name: Select newest Xcode
         run: |
+          echo "== 可用 Xcode =="
+          ls -d /Applications/Xcode*.app 2>/dev/null || true
+          XC=$(ls -d /Applications/Xcode*.app 2>/dev/null | grep -vi beta | sort -V | tail -1)
+          if [ -n "$XC" ]; then
+            echo "选用: $XC"
+            sudo xcode-select -s "$XC"
+          fi
+          echo "== 当前工具链 =="
           xcodebuild -version
-          xcrun simctl list runtimes | head -5 || true
+          echo "iOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
           pod --version
 
       # 与上游 CI 一致的 Flutter 版本（见 .github/actions/setup-flutter/action.yml）
@@ -37,7 +47,7 @@ jobs:
           if [ ! -f ios/Podfile ]; then
             echo "ios/Podfile 缺失，写入标准 Flutter 模板"
             cat > ios/Podfile <<'PODFILE'
-          platform :ios, '13.0'
+          platform :ios, '15.0'
 
           ENV['COCOAPODS_DISABLE_STATS'] = 'true'
 
@@ -77,18 +87,19 @@ jobs:
             installer.pods_project.targets.each do |target|
               flutter_additional_ios_build_settings(target)
               target.build_configurations.each do |config|
-                config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '13.0'
+                config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.0'
               end
             end
           end
           PODFILE
           fi
 
-      # Flutter 3.47 最低 iOS 13，仓库里的工程文件还停在 12.0
+      # 仓库里的工程文件还停在 12.0；Xcode 26 支持的部署目标下限更高，统一提到 15.0
       - name: Bump deployment target
         run: |
-          perl -pi -e 's/IPHONEOS_DEPLOYMENT_TARGET = 1[0-2]\.\d;/IPHONEOS_DEPLOYMENT_TARGET = 13.0;/g' \
+          perl -pi -e 's/IPHONEOS_DEPLOYMENT_TARGET = 1[0-4]\.\d;/IPHONEOS_DEPLOYMENT_TARGET = 15.0;/g' \
             ios/Runner.xcodeproj/project.pbxproj
+          grep -c "IPHONEOS_DEPLOYMENT_TARGET = 15.0" ios/Runner.xcodeproj/project.pbxproj || true
 
       # 仓库的 Info.plist 缺这两项：应用锁（Face ID）与局域网同步扫码（相机）
       - name: Add missing usage descriptions
