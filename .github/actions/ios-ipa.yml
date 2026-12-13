@@ -1,0 +1,125 @@
+name: Build unsigned iOS IPA
+
+# 在 GitHub 的 macOS 虚拟机上编译 Flutter iOS 包，产出未签名的 .ipa，
+# 下载后用 AltStore / AltServer（或 Sideloadly）以你自己的 Apple ID 签名安装。
+#
+# 用法：把本文件放到 fork 仓库的 .github/workflows/ios-ipa.yml，
+# 然后在 Actions 页面手动点 "Run workflow"。
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    # Flutter 3.47 需要 Xcode 16+，macos-15 自带，macos-latest 也可
+    runs-on: macos-15
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun simctl list runtimes | head -5 || true
+          pod --version
+
+      # 与上游 CI 一致的 Flutter 版本（见 .github/actions/setup-flutter/action.yml）
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.47.5'
+          cache: true
+
+      # 仓库里没有 ios/Podfile（iOS 平台从未构建过），这里补一份标准模板
+      - name: Ensure Podfile
+        run: |
+          if [ ! -f ios/Podfile ]; then
+            echo "ios/Podfile 缺失，写入标准 Flutter 模板"
+            cat > ios/Podfile <<'PODFILE'
+          platform :ios, '13.0'
+
+          ENV['COCOAPODS_DISABLE_STATS'] = 'true'
+
+          project 'Runner', {
+            'Debug' => :debug,
+            'Profile' => :release,
+            'Release' => :release,
+          }
+
+          def flutter_root
+            generated_xcode_build_settings_path = File.expand_path(File.join('..', 'Flutter', 'Generated.xcconfig'), __FILE__)
+            unless File.exist?(generated_xcode_build_settings_path)
+              raise "#{generated_xcode_build_settings_path} must exist. Run flutter pub get first"
+            end
+            File.foreach(generated_xcode_build_settings_path) do |line|
+              matches = line.match(/FLUTTER_ROOT\=(.*)/)
+              return matches[1].strip if matches
+            end
+            raise "FLUTTER_ROOT not found in #{generated_xcode_build_settings_path}"
+          end
+
+          require File.expand_path(File.join('packages', 'flutter_tools', 'bin', 'podhelper'), flutter_root)
+
+          flutter_ios_podfile_setup
+
+          target 'Runner' do
+            use_frameworks!
+            use_modular_headers!
+
+            flutter_install_all_ios_pods File.dirname(File.realpath(__FILE__))
+            target 'RunnerTests' do
+              inherit! :search_paths
+            end
+          end
+
+          post_install do |installer|
+            installer.pods_project.targets.each do |target|
+              flutter_additional_ios_build_settings(target)
+              target.build_configurations.each do |config|
+                config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '13.0'
+              end
+            end
+          end
+          PODFILE
+          fi
+
+      # Flutter 3.47 最低 iOS 13，仓库里的工程文件还停在 12.0
+      - name: Bump deployment target
+        run: |
+          perl -pi -e 's/IPHONEOS_DEPLOYMENT_TARGET = 1[0-2]\.\d;/IPHONEOS_DEPLOYMENT_TARGET = 13.0;/g' \
+            ios/Runner.xcodeproj/project.pbxproj
+
+      # 仓库的 Info.plist 缺这两项：应用锁（Face ID）与局域网同步扫码（相机）
+      - name: Add missing usage descriptions
+        run: |
+          PLIST=ios/Runner/Info.plist
+          /usr/libexec/PlistBuddy -c "Add :NSFaceIDUsageDescription string 使用面容 ID 解锁应用和上锁的日记本。" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string 扫描局域网同步的配对二维码时使用相机。" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :NSLocationWhenInUseUsageDescription string 记录日记地点时使用你的位置。" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Print" "$PLIST" | head -40
+
+      - name: Flutter pub get
+        run: flutter pub get
+
+      - name: Build (no codesign)
+        run: flutter build ios --release --no-codesign
+
+      # 未签名 IPA：Payload/Runner.app 打成 zip 即可
+      - name: Package IPA
+        run: |
+          set -e
+          APP_PATH="build/ios/iphoneos/Runner.app"
+          test -d "$APP_PATH" || { echo "未找到 $APP_PATH"; ls -R build/ios | head -50; exit 1; }
+          rm -rf Payload Jotsy.ipa
+          mkdir Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qry Jotsy-unsigned.ipa Payload
+          ls -lh Jotsy-unsigned.ipa
+          shasum -a 256 Jotsy-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Jotsy-unsigned-ipa
+          path: Jotsy-unsigned.ipa
+          retention-days: 7
