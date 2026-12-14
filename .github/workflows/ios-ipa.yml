@@ -8,6 +8,11 @@ name: Build unsigned iOS IPA
 
 on:
   workflow_dispatch:
+    inputs:
+      enable_lan_sync:
+        description: '实验：在 iOS 上开启局域网同步（默认关，可能有兼容问题）'
+        type: boolean
+        default: false
 
 jobs:
   build:
@@ -109,6 +114,26 @@ jobs:
           /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string 扫描局域网同步的配对二维码时使用相机。" "$PLIST" 2>/dev/null || true
           /usr/libexec/PlistBuddy -c "Add :NSLocationWhenInUseUsageDescription string 记录日记地点时使用你的位置。" "$PLIST" 2>/dev/null || true
           /usr/libexec/PlistBuddy -c "Print" "$PLIST" | head -40
+
+      # 实验开关：放开 iOS 的局域网同步。
+      # 配对二维码里带对方 IP 与端口，连接走单播 TCP，不依赖被 iOS 拦掉的组播广播；
+      # 但自动发现和后台同步仍然不可用，需要两台设备都在前台、手动点“立即同步”。
+      - name: Enable LAN sync on iOS (experimental)
+        if: ${{ inputs.enable_lan_sync }}
+        run: |
+          python3 - <<'PY'
+          import re, pathlib
+          p = pathlib.Path('lib/core/services/app_platform.dart')
+          s = p.read_text(encoding='utf-8')
+          s2, n = re.subn(r'(supportsLanSync\s*=>\s*)([^;]+);', r'\1\2 || isIOS;', s)
+          if n == 0:
+              raise SystemExit('未找到 supportsLanSync 定义')
+          p.write_text(s2, encoding='utf-8')
+          print('已放开 supportsLanSync：%d 处' % n)
+          PY
+          grep -A2 "supportsLanSync" lib/core/services/app_platform.dart
+          /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string 与同一局域网内的其他 Jotsy 设备同步日记。" ios/Runner/Info.plist 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Print :NSLocalNetworkUsageDescription" ios/Runner/Info.plist
 
       - name: Flutter pub get
         run: flutter pub get
