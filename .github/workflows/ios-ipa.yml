@@ -115,6 +115,73 @@ jobs:
           /usr/libexec/PlistBuddy -c "Add :NSLocationWhenInUseUsageDescription string 记录日记地点时使用你的位置。" "$PLIST" 2>/dev/null || true
           /usr/libexec/PlistBuddy -c "Print" "$PLIST" | head -40
 
+      # iOS 的沙盒容器路径在更新 / 重装后会变（UUID 变了），而库里的媒体路径
+      # 存的是绝对路径，一变就全部失效，图片显示“文件不存在或无法加载”。
+      # 上游的自愈逻辑（AppDataLocationBootstrapper）在手机端直接 return，
+      # 只有桌面端会重绑，所以这里给手机端补一次：启动时把托管媒体路径重绑到
+      # 当前数据根目录，只在目标文件确实存在时改写，路径正常时是空操作。
+      - name: Patch media path self-heal (iOS container moves)
+        run: |
+          python3 - <<'PY'
+          import pathlib
+
+          p = pathlib.Path('lib/core/services/app_service.dart')
+          s = p.read_text(encoding='utf-8')
+          if '_rebindMobileMediaPaths' in s:
+              print('已打过补丁，跳过')
+              raise SystemExit(0)
+
+          import_anchor = "import 'app_memory_manager.dart';"
+          if import_anchor not in s:
+              raise SystemExit('未找到 import 锚点：app_memory_manager.dart')
+          s = s.replace(
+              import_anchor,
+              import_anchor
+              + "\nimport 'app_data_directory.dart';"
+              + "\nimport 'app_data_media_rebind.dart';"
+              + "\nimport 'app_platform.dart';",
+              1,
+          )
+
+          provider_anchor = "  final database = AppDatabase();\n"
+          if provider_anchor not in s:
+              raise SystemExit('未找到 appDatabaseProvider 锚点')
+          s = s.replace(
+              provider_anchor,
+              provider_anchor
+              + "  // [ios-patch] 容器路径变化后，把库内媒体绝对路径重绑到当前根目录。\n"
+              + "  if (!AppPlatform.isDesktop) {\n"
+              + "    unawaited(_rebindMobileMediaPaths(database));\n"
+              + "  }\n",
+              1,
+          )
+
+          s += """
+          /// [ios-patch] 把库内托管媒体的绝对路径重绑到当前数据根目录。
+          ///
+          /// iOS 每次更新 / 重装后沙盒容器 UUID 可能变化，库里的绝对路径随即失效；
+          /// 目标文件在新根目录下确实存在才改写，正常情况是空操作。
+          Future<void> _rebindMobileMediaPaths(AppDatabase database) async {
+            try {
+              final root = await appDataRootDirectory();
+              final updated = await rebindDatabaseManagedMediaRoot(
+                database: database,
+                newRoot: root.path,
+              );
+              if (updated > 0) {
+                debugPrint('[ios-patch] 媒体路径已重绑 $updated 行');
+              }
+            } catch (error) {
+              debugPrint('[ios-patch] 媒体路径重绑失败: $error');
+            }
+          }
+          """
+
+          p.write_text(s, encoding='utf-8')
+          print('已注入 iOS 媒体路径自愈')
+          PY
+          grep -n -A4 "ios-patch" lib/core/services/app_service.dart | head -40
+
       # 实验开关：放开 iOS 的局域网同步与扫码配对。
       # 配对二维码里带对方 IP 与端口，连接走单播 TCP，不依赖被 iOS 拦掉的组播广播；
       # 但自动发现和后台同步仍然不可用，需要两台设备都在前台、手动点“立即同步”。
